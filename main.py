@@ -240,7 +240,7 @@ async def user_runner(access_token: str):
     )
     agent = Agent(
         name="ecommerce_support_agent",
-        model="gemini-flash-latest",
+        model="gemini-3.5-flash-lite",
         description="AI customer support agent for an e-commerce store.",
         instruction="""
             You are a friendly customer support agent for an online store called ShopAI.
