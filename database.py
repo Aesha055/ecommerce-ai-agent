@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import logging
 
 DB_PATH = "ecommerce.db"
 
@@ -11,79 +12,81 @@ def get_connection():
 
 def init_db():
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.executescript("""
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT DEFAULT 'customer',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
+        cur.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT DEFAULT 'customer',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
 
-    CREATE TABLE IF NOT EXISTS products (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        price REAL NOT NULL,
-        stock INTEGER NOT NULL,
-        category TEXT NOT NULL
-    );
+        CREATE TABLE IF NOT EXISTS products (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            price REAL NOT NULL,
+            stock INTEGER NOT NULL,
+            category TEXT NOT NULL
+        );
 
-    CREATE TABLE IF NOT EXISTS orders (
-        id TEXT PRIMARY KEY,
-        user_id INTEGER,
-        product_id TEXT,
-        item TEXT NOT NULL,
-        status TEXT DEFAULT 'Processing',
-        eta TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (user_id) REFERENCES users(id),
-        FOREIGN KEY (product_id) REFERENCES products(id)
-    );
+        CREATE TABLE IF NOT EXISTS orders (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER,
+            product_id TEXT,
+            item TEXT NOT NULL,
+            status TEXT DEFAULT 'Processing',
+            eta TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            FOREIGN KEY (product_id) REFERENCES products(id)
+        );
 
-    CREATE TABLE IF NOT EXISTS return_requests (
-        order_id TEXT PRIMARY KEY NOT NULL,
-        user_id INTEGER NOT NULL,
-        reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (order_id) REFERENCES orders(id),
-        FOREIGN KEY (user_id) REFERENCES users(id)
-    );
+        CREATE TABLE IF NOT EXISTS return_requests (
+            order_id TEXT PRIMARY KEY NOT NULL,
+            user_id INTEGER NOT NULL,
+            reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id) REFERENCES orders(id),
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        );
 
-    CREATE TABLE IF NOT EXISTS chat_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        role TEXT,
-        message TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (user_id) REFERENCES users(id)
-    );
-    """)
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            role TEXT,
+            message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+        """)
 
-    cur.executemany("""
-        INSERT OR IGNORE INTO products (id, name, price, stock, category)
-        VALUES (?, ?, ?, ?, ?)
-    """, [
-        ("P001", "Nike Air Max", 4999, 15, "Shoes"),
-        ("P002", "Samsung 55 TV", 49999, 3, "Electronics"),
-        ("P003", "Leather Laptop Bag", 1999, 20, "Accessories"),
-        ("P004", "Wireless Earbuds", 2499, 8, "Electronics"),
-    ])
+        cur.executemany("""
+            INSERT OR IGNORE INTO products (id, name, price, stock, category)
+            VALUES (?, ?, ?, ?, ?)
+        """, [
+            ("P001", "Nike Air Max", 4999, 15, "Shoes"),
+            ("P002", "Samsung 55 TV", 49999, 3, "Electronics"),
+            ("P003", "Leather Laptop Bag", 1999, 20, "Accessories"),
+            ("P004", "Wireless Earbuds", 2499, 8, "Electronics"),
+        ])
 
-    cur.executemany("""
-        INSERT OR IGNORE INTO orders (id, item, status, eta)
-        VALUES (?, ?, ?, ?)
-    """, [
-        ("ORD001", "Nike Shoes", "Shipped", "Tomorrow"),
-        ("ORD002", "Samsung TV", "Delivered", "Done"),
-        ("ORD003", "Laptop Bag", "Processing", "3 days"),
-    ])
+        cur.executemany("""
+            INSERT OR IGNORE INTO orders (id, item, status, eta)
+            VALUES (?, ?, ?, ?)
+        """, [
+            ("ORD001", "Nike Shoes", "Shipped", "Tomorrow"),
+            ("ORD002", "Samsung TV", "Delivered", "Done"),
+            ("ORD003", "Laptop Bag", "Processing", "3 days"),
+        ])
 
-    conn.commit()
-    conn.close()
-    print("✅ Database ready!")
+        conn.commit()
+    finally:
+        conn.close()
+    logging.getLogger("uvicorn.error").info("Database ready")
 
 if __name__ == "__main__":
     init_db()

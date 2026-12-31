@@ -61,7 +61,7 @@ def mcp_server(monkeypatch):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(main.internal_mcp_app, log_level="error"))
+    server = uvicorn.Server(uvicorn.Config(main.internal_mcp_app, log_config=None, access_log=False))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:

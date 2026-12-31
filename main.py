@@ -2,9 +2,11 @@ import os
 import asyncio
 import threading
 import secrets
-from contextlib import asynccontextmanager
+import logging
+from contextlib import asynccontextmanager, aclosing
 import uvicorn
-from fastmcp import FastMCP
+from fastmcp import FastMCP, Client
+from fastmcp.client.transports import SSETransport
 from fastmcp.server.dependencies import get_http_headers
 from starlette.responses import JSONResponse
 from httpx2 import AsyncClient, Timeout
@@ -20,7 +22,7 @@ from database import init_db, get_owned_order, create_return_request
 from rate_limit import ChatRateLimiter
 from faq import answer_faq
 from google.adk.agents import Agent
-from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
+from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import SseConnectionParams
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -28,7 +30,28 @@ from google.genai import types
 
 os.environ["GOOGLE_API_KEY"] = os.getenv("GEMINI_API_KEY", "")
 
-app = FastAPI(title="E-Commerce AI Agent")
+logger = logging.getLogger("uvicorn.error")
+CHAT_TIMEOUT_SECONDS = 45
+
+
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        jwt_secret()
+        init_db()
+        seed_demo_user()
+        await start_agent()
+    except Exception as exc:
+        logger.error("Application startup failed (%s)", type(exc).__name__)
+        await stop_agent()
+        raise
+    try:
+        yield
+    finally:
+        await stop_agent()
+
+
+app = FastAPI(title="E-Commerce AI Agent", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -111,7 +134,9 @@ def get_faq(topic: str) -> dict:
 
 # Random, process-local key: never exposed to callers or sent to the model.
 INTERNAL_MCP_KEY = secrets.token_urlsafe(32)
-MCP_URL = "http://127.0.0.1:8765/sse"
+MCP_PORT = 8765
+MCP_URL = f"http://127.0.0.1:{MCP_PORT}/sse"
+MCP_STARTUP_TIMEOUT = 10
 mcp_app = mcp.http_app(transport="sse")
 
 
@@ -125,30 +150,78 @@ async def internal_mcp_app(scope, receive, send):
     await mcp_app(scope, receive, send)
 
 
-def run_mcp_server():
-    # No public /mcp mount; the private listener accepts only loopback traffic.
-    uvicorn.run(internal_mcp_app, host="127.0.0.1", port=8765, log_level="error")
-
-
 session_service = InMemorySessionService()
 agent_ready = False
 chat_limiter = ChatRateLimiter()
+mcp_server = None
+mcp_thread = None
+
+EXPECTED_TOOLS = {
+    "search_products", "get_product_details", "check_stock",
+    "check_order_status", "process_return_request", "get_faq",
+}
 
 
-@app.on_event("startup")
-async def startup():
-    jwt_secret()
-    init_db()
-    seed_demo_user()
-    await start_agent()
+async def probe_mcp():
+    """Perform an authenticated MCP handshake and discover the expected tools."""
+    transport = SSETransport(
+        MCP_URL, headers={"X-Internal-MCP-Key": INTERNAL_MCP_KEY},
+        httpx_client_factory=internal_http_client,
+    )
+    async with Client(transport, timeout=2) as client:
+        tools = await client.list_tools()
+        if not EXPECTED_TOOLS <= {tool.name for tool in tools}:
+            raise RuntimeError("MCP tools missing")
+
+
+async def wait_for_mcp(server, thread, timeout):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if not thread.is_alive():
+            raise RuntimeError("MCP server stopped before becoming ready")
+        if server.started:
+            try:
+                remaining = deadline - asyncio.get_running_loop().time()
+                await asyncio.wait_for(probe_mcp(), timeout=min(2, remaining))
+                return
+            except Exception as exc:
+                # Log only the type; upstream error details may contain credentials.
+                logger.debug("MCP readiness pending (%s)", type(exc).__name__)
+        await asyncio.sleep(0.1)
+    raise RuntimeError("MCP readiness timed out")
 
 
 async def start_agent():
-    global agent_ready
-    threading.Thread(target=run_mcp_server, daemon=True).start()
-    await asyncio.sleep(2)  # Replaced with a readiness check in Step 5.
+    global agent_ready, mcp_server, mcp_thread
+    agent_ready = False
+    # No public /mcp mount; only a loopback listener.
+    mcp_server = uvicorn.Server(uvicorn.Config(
+        internal_mcp_app, host="127.0.0.1", port=MCP_PORT,
+        log_config=None, access_log=False, timeout_graceful_shutdown=3,
+    ))
+    mcp_thread = threading.Thread(target=mcp_server.run, daemon=True)
+    mcp_thread.start()
+    await wait_for_mcp(mcp_server, mcp_thread, MCP_STARTUP_TIMEOUT)
     agent_ready = True
-    print("✅ Agent initialised and ready!")
+    logger.info("MCP is ready; all expected tools discovered")
+
+
+async def stop_agent():
+    global agent_ready, mcp_server, mcp_thread
+    agent_ready = False
+    if mcp_server is not None and mcp_thread is not None:
+        mcp_server.should_exit = True
+        await asyncio.to_thread(mcp_thread.join, 5)
+        if mcp_thread.is_alive():
+            logger.warning("MCP shutdown timed out; forcing exit")
+            mcp_server.force_exit = True
+            await asyncio.to_thread(mcp_thread.join, 2)
+        if mcp_thread.is_alive():
+            logger.error("MCP server thread did not exit")
+            return
+        logger.info("MCP server stopped")
+        mcp_server = None
+        mcp_thread = None
 
 
 def internal_http_client(headers=None, timeout=None, auth=None):
@@ -161,7 +234,7 @@ def internal_http_client(headers=None, timeout=None, auth=None):
 async def user_runner(access_token: str):
     # Each request has its own MCP connection and verified account's credentials.
     # Do not modify a shared toolset's headers; concurrent users could be mixed.
-    mcp_toolset = MCPToolset(
+    mcp_toolset = McpToolset(
         connection_params=SseConnectionParams(
             url=MCP_URL,
             httpx_client_factory=internal_http_client,
@@ -247,32 +320,55 @@ class ChatResponse(BaseModel):
 async def chat(req: ChatRequest, user: dict = Depends(current_user)):
     # Never derive identity from a client-provided session ID.
     owner = f'{user["id"]}:{user["login_id"]}'
-    if not agent_ready:
+    if not agent_ready or (mcp_thread is not None and not mcp_thread.is_alive()):
         raise HTTPException(status_code=503, detail="Agent is still starting up. Please try again.")
     retry_after = chat_limiter.retry_after(user["id"])
     if retry_after:
         raise HTTPException(status_code=429, detail="Too many chat requests. Try again later.",
                             headers={"Retry-After": str(retry_after)})
-    if req.session_id is None:
-        session_id = str(uuid4())
-        await session_service.create_session(
-            app_name="ecommerce_agent", user_id=owner, session_id=session_id,
-        )
-    else:
-        session_id = req.session_id
-        session = await session_service.get_session(
-            app_name="ecommerce_agent", user_id=owner, session_id=session_id,
-        )
-        if session is None:
-            raise HTTPException(status_code=404, detail="Session not found. Start a new chat.")
+    try:
+        if req.session_id is None:
+            session_id = str(uuid4())
+            await session_service.create_session(
+                app_name="ecommerce_agent", user_id=owner, session_id=session_id,
+            )
+        else:
+            session_id = req.session_id
+            session = await session_service.get_session(
+                app_name="ecommerce_agent", user_id=owner, session_id=session_id,
+            )
+            if session is None:
+                raise HTTPException(status_code=404, detail="Session not found. Start a new chat.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Session storage failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Session service unavailable. Try again.") from None
 
     content = types.Content(role="user", parts=[types.Part(text=req.message)])
-    reply_text = "Sorry, I couldn't process that. Please try again."
-    async with user_runner(user["access_token"]) as runner:
-        async for event in runner.run_async(user_id=owner, session_id=session_id, new_message=content):
-            if event.is_final_response() and event.content and event.content.parts:
-                reply_text = event.content.parts[0].text
-                break
+    reply_text = ""
+    try:
+        async with asyncio.timeout(CHAT_TIMEOUT_SECONDS):
+            async with user_runner(user["access_token"]) as runner:
+                events = runner.run_async(user_id=owner, session_id=session_id, new_message=content)
+                async with aclosing(events):
+                    async for event in events:
+                        if event.is_final_response() and event.content and event.content.parts:
+                            reply_text = " ".join(
+                                part.text for part in event.content.parts
+                                if isinstance(part.text, str) and part.text.strip()
+                            )
+                            if reply_text:
+                                break
+    except TimeoutError:
+        logger.warning("Agent request exceeded time limit")
+        raise HTTPException(status_code=504, detail="Agent took too long. Try again.") from None
+    except Exception as exc:
+        logger.error("Agent request failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="AI service unavailable. Try again.") from None
+    if not reply_text:
+        logger.warning("Agent returned no final text response")
+        raise HTTPException(status_code=502, detail="AI service returned no response. Try again.")
     return ChatResponse(reply=reply_text, session_id=session_id)
 
 @app.get("/")
