@@ -124,8 +124,14 @@ def seed_demo_user() -> int:
                              (hash_password(password), user_id))
         for order_id, product_id in [("ORD001", "P001"), ("ORD002", "P002"), ("ORD003", "P003")]:
             conn.execute(
-                "UPDATE orders SET user_id = ?, product_id = ? WHERE id = ? AND user_id IS NULL",
+                "UPDATE orders SET user_id = ?, product_id = COALESCE(product_id, ?) "
+                "WHERE id = ? AND user_id IS NULL",
                 (user_id, product_id, order_id),
+            )
+            # Backfill a missing product link on an existing demo-owned order only.
+            conn.execute(
+                "UPDATE orders SET product_id = ? WHERE id = ? AND user_id = ? AND product_id IS NULL",
+                (product_id, order_id, user_id),
             )
         conn.commit()
         return user_id

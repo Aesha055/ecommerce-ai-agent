@@ -28,8 +28,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS products (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            price REAL NOT NULL,
-            stock INTEGER NOT NULL,
+            price REAL NOT NULL CHECK (price >= 0),
+            stock INTEGER NOT NULL CHECK (typeof(stock) = 'integer' AND stock >= 0),
             category TEXT NOT NULL
         );
 
@@ -65,8 +65,8 @@ def init_db():
         """)
 
         cur.executemany("""
-            INSERT OR IGNORE INTO products (id, name, price, stock, category)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO products (id, name, price, stock, category)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
         """, [
             ("P001", "Nike Air Max", 4999, 15, "Shoes"),
             ("P002", "Samsung 55 TV", 49999, 3, "Electronics"),
@@ -75,21 +75,18 @@ def init_db():
         ])
 
         cur.executemany("""
-            INSERT OR IGNORE INTO orders (id, item, status, eta)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO orders (id, product_id, item, status, eta)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
         """, [
-            ("ORD001", "Nike Shoes", "Shipped", "Tomorrow"),
-            ("ORD002", "Samsung TV", "Delivered", "Done"),
-            ("ORD003", "Laptop Bag", "Processing", "3 days"),
+            ("ORD001", "P001", "Nike Shoes", "Shipped", "Tomorrow"),
+            ("ORD002", "P002", "Samsung TV", "Delivered", "Done"),
+            ("ORD003", "P003", "Laptop Bag", "Processing", "3 days"),
         ])
 
         conn.commit()
     finally:
         conn.close()
     logging.getLogger("uvicorn.error").info("Database ready")
-
-if __name__ == "__main__":
-    init_db()
 
 
 def get_owned_order(order_id: str, user_id: int):
@@ -103,7 +100,6 @@ def get_owned_order(order_id: str, user_id: int):
         return dict(row) if row else None
     finally:
         conn.close()
-
 
 
 def create_return_request(order_id: str, user_id: int, reason: str) -> dict:
@@ -140,3 +136,36 @@ def create_return_request(order_id: str, user_id: int, reason: str) -> dict:
             }
     finally:
         conn.close()
+
+
+
+def search_catalog_products(query: str) -> list[dict]:
+    """Case-insensitive literal substring search across name and category."""
+    query = query.strip().lower()
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, price, stock, category FROM products "
+            "WHERE instr(lower(name), ?) > 0 OR instr(lower(category), ?) > 0 "
+            "ORDER BY id",
+            (query, query),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def get_catalog_product(product_id: str):
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id, name, price, stock, category FROM products WHERE id = ?",
+            (product_id.strip().upper(),),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    init_db()

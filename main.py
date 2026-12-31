@@ -18,7 +18,8 @@ from typing import Literal
 from uuid import uuid4
 from auth import (jwt_secret, seed_demo_user, register_user, login_user,
                   decode_token, get_user_by_id)
-from database import init_db, get_owned_order, create_return_request
+from database import (init_db, get_owned_order, create_return_request,
+                      search_catalog_products, get_catalog_product)
 from rate_limit import ChatRateLimiter
 from faq import answer_faq
 from google.adk.agents import Agent
@@ -60,34 +61,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-products = {
-    "P001": {"name": "Nike Air Max",       "price": 4999,  "stock": 15, "category": "Shoes"},
-    "P002": {"name": "Samsung 55 TV",      "price": 49999, "stock": 3,  "category": "Electronics"},
-    "P003": {"name": "Leather Laptop Bag", "price": 1999,  "stock": 20, "category": "Accessories"},
-    "P004": {"name": "Wireless Earbuds",   "price": 2499,  "stock": 8,  "category": "Electronics"},
-}
-
 mcp = FastMCP("ecommerce-product-catalog")
 
 @mcp.tool()
 def search_products(query: str) -> dict:
     """Search for products by name or category."""
-    results = [{"id": pid, **p} for pid, p in products.items()
-               if query.lower() in p["name"].lower() or query.lower() in p["category"].lower()]
+    results = search_catalog_products(query)
     return {"results": results if results else "No products found."}
 
 @mcp.tool()
 def get_product_details(product_id: str) -> dict:
     """Get full details of a product by its ID."""
-    p = products.get(product_id.upper())
-    return {"product_id": product_id, **p} if p else {"error": f"Product {product_id} not found."}
+    p = get_catalog_product(product_id)
+    if p is None:
+        return {"error": f"Product {product_id} not found."}
+    return {"product_id": p["id"], "name": p["name"], "price": p["price"],
+            "stock": p["stock"], "category": p["category"]}
 
 @mcp.tool()
 def check_stock(product_id: str) -> dict:
     """Check if a product is in stock."""
-    p = products.get(product_id.upper())
+    p = get_catalog_product(product_id)
     if p:
-        return {"product_id": product_id, "name": p["name"], "in_stock": p["stock"] > 0, "quantity": p["stock"]}
+        return {"product_id": p["id"], "name": p["name"], "in_stock": p["stock"] > 0, "quantity": p["stock"]}
     return {"error": f"Product {product_id} not found."}
 
 def mcp_user_id() -> int | None:
