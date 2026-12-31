@@ -1,4 +1,5 @@
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ from jose import jwt
 import main
 from auth import create_token
 from database import get_connection
+from rate_limit import ChatRateLimiter
 
 DEMO_EMAIL = "demo@example.com"
 DEMO_PASSWORD = "test-only-demo-password"
@@ -38,10 +40,17 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.db"))
     runner = FakeRunner()
     monkeypatch.setattr(main, "session_service", InMemorySessionService())
-    monkeypatch.setattr(main, "runner", None)
+    monkeypatch.setattr(main, "agent_ready", False)
+    monkeypatch.setattr(main, "chat_limiter", ChatRateLimiter())
 
     async def fake_start():
-        main.runner = runner
+        main.agent_ready = True
+
+    @asynccontextmanager
+    async def fake_runner(access_token):
+        yield runner
+
+    monkeypatch.setattr(main, "user_runner", fake_runner)
 
     monkeypatch.setattr(main, "start_agent", fake_start)
     return runner

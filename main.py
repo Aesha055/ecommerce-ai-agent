@@ -1,8 +1,13 @@
 import os
 import asyncio
 import threading
+import secrets
+from contextlib import asynccontextmanager
 import uvicorn
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_headers
+from starlette.responses import JSONResponse
+from httpx2 import AsyncClient, Timeout
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +16,8 @@ from typing import Literal
 from uuid import uuid4
 from auth import (jwt_secret, seed_demo_user, register_user, login_user,
                   decode_token, get_user_by_id)
-from database import init_db
+from database import init_db, get_owned_order
+from rate_limit import ChatRateLimiter
 from google.adk.agents import Agent
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import SseConnectionParams
@@ -37,12 +43,6 @@ products = {
     "P004": {"name": "Wireless Earbuds",   "price": 2499,  "stock": 8,  "category": "Electronics"},
 }
 
-orders = {
-    "ORD001": {"item": "Nike Shoes",  "status": "Shipped",    "eta": "Tomorrow"},
-    "ORD002": {"item": "Samsung TV",  "status": "Delivered",  "eta": "Done"},
-    "ORD003": {"item": "Laptop Bag",  "status": "Processing", "eta": "3 days"},
-}
-
 mcp = FastMCP("ecommerce-product-catalog")
 
 @mcp.tool()
@@ -66,19 +66,42 @@ def check_stock(product_id: str) -> dict:
         return {"product_id": product_id, "name": p["name"], "in_stock": p["stock"] > 0, "quantity": p["stock"]}
     return {"error": f"Product {product_id} not found."}
 
+def mcp_user_id() -> int | None:
+    # Identity comes from the authenticated HTTP connection, not a model argument.
+    headers = get_http_headers(include={"authorization"})
+    if not secrets.compare_digest(headers.get("x-internal-mcp-key", "").encode(), INTERNAL_MCP_KEY.encode()):
+        return None
+    authorization = headers.get("authorization", "")
+    if not authorization.startswith("Bearer "):
+        return None
+    payload = decode_token(authorization.removeprefix("Bearer "))
+    user = get_user_by_id(int(payload["sub"])) if payload else None
+    return user["id"] if user else None
+
+
+def owned_order(order_id: str):
+    user_id = mcp_user_id()
+    return get_owned_order(order_id, user_id) if user_id is not None else None
+
+
 @mcp.tool()
 def check_order_status(order_id: str) -> dict:
-    """Check the status of a customer order by order ID."""
-    order = orders.get(order_id.upper())
-    return {"status": "success", "order_id": order_id, **order} if order else {"status": "error", "message": f"Order {order_id} not found."}
+    """Check the status of the authenticated customer's own order."""
+    order = owned_order(order_id)
+    if order is None:
+        return {"status": "error", "message": "Order not found."}
+    return {"status": "success", "order_id": order["id"], "item": order["item"],
+            "order_status": order["status"], "eta": order["eta"]}
+
 
 @mcp.tool()
 def process_return_request(order_id: str, reason: str) -> dict:
-    """Process a return request for a given order."""
-    order = orders.get(order_id.upper())
-    if order:
-        return {"status": "success", "message": f"Return for {order_id} accepted. Reason: {reason}. Refund in 5-7 days."}
-    return {"status": "error", "message": f"Order {order_id} not found."}
+    """Process a return request for the authenticated customer's own order."""
+    order = owned_order(order_id)
+    if order is None:
+        return {"status": "error", "message": "Order not found."}
+    return {"status": "success", "message": f"Return for {order['id']} accepted. Reason: {reason}. Refund in 5-7 days."}
+
 
 @mcp.tool()
 def get_faq(topic: str) -> dict:
@@ -91,15 +114,31 @@ def get_faq(topic: str) -> dict:
     }
     return {"status": "success", "answer": faqs.get(topic.lower(), "Sorry, I don't have info on that topic.")}
 
+# Random, process-local key: never exposed to callers or sent to the model.
+INTERNAL_MCP_KEY = secrets.token_urlsafe(32)
+MCP_URL = "http://127.0.0.1:8765/sse"
 mcp_app = mcp.http_app(transport="sse")
 
-def run_mcp_server():
-    uvicorn.run(mcp_app, host="0.0.0.0", port=8765, log_level="error")
 
-app.mount("/mcp", mcp_app)
+async def internal_mcp_app(scope, receive, send):
+    if scope["type"] == "http":
+        headers = dict(scope["headers"])
+        supplied = headers.get(b"x-internal-mcp-key", b"")
+        if not secrets.compare_digest(supplied, INTERNAL_MCP_KEY.encode()):
+            await JSONResponse({"detail": "Forbidden"}, status_code=403)(scope, receive, send)
+            return
+    await mcp_app(scope, receive, send)
+
+
+def run_mcp_server():
+    # No public /mcp mount; the private listener accepts only loopback traffic.
+    uvicorn.run(internal_mcp_app, host="127.0.0.1", port=8765, log_level="error")
+
 
 session_service = InMemorySessionService()
-runner = None
+agent_ready = False
+chat_limiter = ChatRateLimiter()
+
 
 @app.on_event("startup")
 async def startup():
@@ -110,14 +149,31 @@ async def startup():
 
 
 async def start_agent():
-    global runner
+    global agent_ready
     threading.Thread(target=run_mcp_server, daemon=True).start()
-    await asyncio.sleep(2)
+    await asyncio.sleep(2)  # Replaced with a readiness check in Step 5.
+    agent_ready = True
+    print("✅ Agent initialised and ready!")
 
+
+def internal_http_client(headers=None, timeout=None, auth=None):
+    # Internal credentials must never be sent through a system HTTP proxy.
+    return AsyncClient(headers=headers, timeout=timeout or Timeout(30, read=300),
+                       auth=auth, trust_env=False)
+
+
+@asynccontextmanager
+async def user_runner(access_token: str):
+    # Each request has its own MCP connection and verified account's credentials.
+    # Do not modify a shared toolset's headers; concurrent users could be mixed.
     mcp_toolset = MCPToolset(
-        connection_params=SseConnectionParams(url="http://0.0.0.0:8765/sse")
+        connection_params=SseConnectionParams(
+            url=MCP_URL,
+            httpx_client_factory=internal_http_client,
+            headers={"X-Internal-MCP-Key": INTERNAL_MCP_KEY,
+                     "Authorization": f"Bearer {access_token}"},
+        )
     )
-
     agent = Agent(
         name="ecommerce_support_agent",
         model="gemini-flash-latest",
@@ -130,9 +186,12 @@ async def start_agent():
         """,
         tools=[mcp_toolset],
     )
-
     runner = Runner(agent=agent, app_name="ecommerce_agent", session_service=session_service)
-    print("✅ Agent initialised and ready!")
+    try:
+        yield runner
+    finally:
+        await runner.close()
+
 
 security = HTTPBearer(auto_error=False)
 
@@ -144,7 +203,7 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(secu
         raise HTTPException(status_code=401, detail="Invalid or expired token",
                             headers={"WWW-Authenticate": "Bearer"})
     # Same account can log in multiple times; a demo login does not share sessions.
-    return {**user, "login_id": payload["jti"]}
+    return {**user, "login_id": payload["jti"], "access_token": credentials.credentials}
 
 
 class RegisterRequest(BaseModel):
@@ -192,8 +251,12 @@ class ChatResponse(BaseModel):
 async def chat(req: ChatRequest, user: dict = Depends(current_user)):
     # Never derive identity from a client-provided session ID.
     owner = f'{user["id"]}:{user["login_id"]}'
-    if runner is None:
+    if not agent_ready:
         raise HTTPException(status_code=503, detail="Agent is still starting up. Please try again.")
+    retry_after = chat_limiter.retry_after(user["id"])
+    if retry_after:
+        raise HTTPException(status_code=429, detail="Too many chat requests. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
     if req.session_id is None:
         session_id = str(uuid4())
         await session_service.create_session(
@@ -209,10 +272,11 @@ async def chat(req: ChatRequest, user: dict = Depends(current_user)):
 
     content = types.Content(role="user", parts=[types.Part(text=req.message)])
     reply_text = "Sorry, I couldn't process that. Please try again."
-    async for event in runner.run_async(user_id=owner, session_id=session_id, new_message=content):
-        if event.is_final_response() and event.content and event.content.parts:
-            reply_text = event.content.parts[0].text
-            break
+    async with user_runner(user["access_token"]) as runner:
+        async for event in runner.run_async(user_id=owner, session_id=session_id, new_message=content):
+            if event.is_final_response() and event.content and event.content.parts:
+                reply_text = event.content.parts[0].text
+                break
     return ChatResponse(reply=reply_text, session_id=session_id)
 
 @app.get("/")

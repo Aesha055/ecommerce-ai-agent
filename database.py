@@ -78,3 +78,16 @@ def init_db():
 
 if __name__ == "__main__":
     init_db()
+
+
+def get_owned_order(order_id: str, user_id: int):
+    """Return only an order belonging to this verified account."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id, item, status, eta FROM orders WHERE id = ? AND user_id = ?",
+            (order_id.strip().upper(), user_id),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
