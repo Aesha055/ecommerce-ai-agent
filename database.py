@@ -43,6 +43,15 @@ def init_db():
         FOREIGN KEY (product_id) REFERENCES products(id)
     );
 
+    CREATE TABLE IF NOT EXISTS return_requests (
+        order_id TEXT PRIMARY KEY NOT NULL,
+        user_id INTEGER NOT NULL,
+        reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (order_id) REFERENCES orders(id),
+        FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+
     CREATE TABLE IF NOT EXISTS chat_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,
@@ -89,5 +98,42 @@ def get_owned_order(order_id: str, user_id: int):
             (order_id.strip().upper(), user_id),
         ).fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+
+def create_return_request(order_id: str, user_id: int, reason: str) -> dict:
+    """Validate ownership and eligibility, then insert one return per order."""
+    order_id = order_id.strip().upper()
+    reason = reason.strip()
+    conn = get_connection()
+    try:
+        # Lock the write transaction before checking order status and inserting.
+        # Concurrent requests cannot both pass the check and create a return.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            order = conn.execute(
+                "SELECT status FROM orders WHERE id = ? AND user_id = ?",
+                (order_id, user_id),
+            ).fetchone()
+            if order is None:
+                return {"status": "error", "message": "Order not found."}
+            if order["status"] != "Delivered":
+                return {"status": "error", "message": "Only Delivered orders can be returned."}
+            if not reason:
+                return {"status": "error", "message": "A return reason is required."}
+            cursor = conn.execute(
+                "INSERT INTO return_requests (order_id, user_id, reason) VALUES (?, ?, ?) "
+                "ON CONFLICT(order_id) DO NOTHING",
+                (order_id, user_id, reason),
+            )
+            if cursor.rowcount == 0:
+                return {"status": "error", "message": "A return request already exists for this order."}
+            return {
+                "status": "success",
+                "order_id": order_id,
+                "message": "Demo return request recorded. No real refund has been issued.",
+            }
     finally:
         conn.close()

@@ -16,7 +16,7 @@ from typing import Literal
 from uuid import uuid4
 from auth import (jwt_secret, seed_demo_user, register_user, login_user,
                   decode_token, get_user_by_id)
-from database import init_db, get_owned_order
+from database import init_db, get_owned_order, create_return_request
 from rate_limit import ChatRateLimiter
 from google.adk.agents import Agent
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
@@ -96,11 +96,11 @@ def check_order_status(order_id: str) -> dict:
 
 @mcp.tool()
 def process_return_request(order_id: str, reason: str) -> dict:
-    """Process a return request for the authenticated customer's own order."""
-    order = owned_order(order_id)
-    if order is None:
+    """Record a demo return request for the authenticated customer's Delivered order."""
+    user_id = mcp_user_id()
+    if user_id is None:
         return {"status": "error", "message": "Order not found."}
-    return {"status": "success", "message": f"Return for {order['id']} accepted. Reason: {reason}. Refund in 5-7 days."}
+    return create_return_request(order_id, user_id, reason)
 
 
 @mcp.tool()
@@ -181,6 +181,7 @@ async def user_runner(access_token: str):
         instruction="""
             You are a friendly customer support agent for an online store called ShopAI.
             Help customers with order status, returns, product search, stock checks, and FAQs.
+            Returns are demo requests only; never promise a real refund.
             Always be polite and concise.
             If you cannot help, say: 'Let me connect you to a human agent.'
         """,
