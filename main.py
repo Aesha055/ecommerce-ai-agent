@@ -3,9 +3,15 @@ import asyncio
 import threading
 import uvicorn
 from fastmcp import FastMCP
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from typing import Literal
+from uuid import uuid4
+from auth import (jwt_secret, seed_demo_user, register_user, login_user,
+                  decode_token, get_user_by_id)
+from database import init_db
 from google.adk.agents import Agent
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import SseConnectionParams
@@ -90,9 +96,6 @@ mcp_app = mcp.http_app(transport="sse")
 def run_mcp_server():
     uvicorn.run(mcp_app, host="0.0.0.0", port=8765, log_level="error")
 
-thread = threading.Thread(target=run_mcp_server, daemon=True)
-thread.start()
-
 app.mount("/mcp", mcp_app)
 
 session_service = InMemorySessionService()
@@ -100,7 +103,15 @@ runner = None
 
 @app.on_event("startup")
 async def startup():
+    jwt_secret()
+    init_db()
+    seed_demo_user()
+    await start_agent()
+
+
+async def start_agent():
     global runner
+    threading.Thread(target=run_mcp_server, daemon=True).start()
     await asyncio.sleep(2)
 
     mcp_toolset = MCPToolset(
@@ -123,33 +134,86 @@ async def startup():
     runner = Runner(agent=agent, app_name="ecommerce_agent", session_service=session_service)
     print("✅ Agent initialised and ready!")
 
+security = HTTPBearer(auto_error=False)
+
+
+def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(security)):
+    payload = decode_token(credentials.credentials) if credentials else None
+    user = get_user_by_id(int(payload["sub"])) if payload else None
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token",
+                            headers={"WWW-Authenticate": "Bearer"})
+    # Same account can log in multiple times; a demo login does not share sessions.
+    return {**user, "login_id": payload["jti"]}
+
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    role: Literal["customer"] = "customer"
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/register")
+def register(req: RegisterRequest):
+    result = register_user(req.name, req.email, req.password)
+    if not result["success"]:
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@app.post("/login")
+def login(req: LoginRequest):
+    result = login_user(req.email, req.password)
+    if not result["success"]:
+        raise HTTPException(status_code=401, detail=result["message"])
+    return result
+
+
+@app.get("/me")
+def me(user: dict = Depends(current_user)):
+    return {key: user[key] for key in ("id", "name", "email", "role")}
+
+
 class ChatRequest(BaseModel):
     message: str
-    session_id: str = "default"
+    session_id: str | None = None
 
 class ChatResponse(BaseModel):
     reply: str
     session_id: str
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, user: dict = Depends(current_user)):
+    # Never derive identity from a client-provided session ID.
+    owner = f'{user["id"]}:{user["login_id"]}'
     if runner is None:
-        return ChatResponse(reply="Agent is still starting up. Please try again.", session_id=req.session_id)
-    try:
+        raise HTTPException(status_code=503, detail="Agent is still starting up. Please try again.")
+    if req.session_id is None:
+        session_id = str(uuid4())
         await session_service.create_session(
-            app_name="ecommerce_agent",
-            user_id=req.session_id,
-            session_id=req.session_id,
+            app_name="ecommerce_agent", user_id=owner, session_id=session_id,
         )
-    except Exception:
-        pass
+    else:
+        session_id = req.session_id
+        session = await session_service.get_session(
+            app_name="ecommerce_agent", user_id=owner, session_id=session_id,
+        )
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found. Start a new chat.")
+
     content = types.Content(role="user", parts=[types.Part(text=req.message)])
     reply_text = "Sorry, I couldn't process that. Please try again."
-    async for event in runner.run_async(user_id=req.session_id, session_id=req.session_id, new_message=content):
+    async for event in runner.run_async(user_id=owner, session_id=session_id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:
             reply_text = event.content.parts[0].text
             break
-    return ChatResponse(reply=reply_text, session_id=req.session_id)
+    return ChatResponse(reply=reply_text, session_id=session_id)
 
 @app.get("/")
 def home():
