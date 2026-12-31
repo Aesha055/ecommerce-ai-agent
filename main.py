@@ -18,6 +18,7 @@ from auth import (jwt_secret, seed_demo_user, register_user, login_user,
                   decode_token, get_user_by_id)
 from database import init_db, get_owned_order, create_return_request
 from rate_limit import ChatRateLimiter
+from faq import answer_faq
 from google.adk.agents import Agent
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import SseConnectionParams
@@ -106,13 +107,7 @@ def process_return_request(order_id: str, reason: str) -> dict:
 @mcp.tool()
 def get_faq(topic: str) -> dict:
     """Answer FAQs about shipping, payment, returns, cancellations."""
-    faqs = {
-        "shipping": "Free shipping above ₹999. Delivery in 3-5 days.",
-        "return":   "Return within 30 days. Items must be unused.",
-        "payment":  "We accept UPI, cards, net banking, and COD.",
-        "cancel":   "Cancel within 24 hours of placing the order.",
-    }
-    return {"status": "success", "answer": faqs.get(topic.lower(), "Sorry, I don't have info on that topic.")}
+    return answer_faq(topic)
 
 # Random, process-local key: never exposed to callers or sent to the model.
 INTERNAL_MCP_KEY = secrets.token_urlsafe(32)
