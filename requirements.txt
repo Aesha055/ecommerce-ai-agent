@@ -1,11 +1,11 @@
-google-adk
-fastapi
-uvicorn
-fastmcp
-google-genai
-pydantic
+google-adk==2.17.1
+fastapi==0.170.9
+uvicorn==0.58.0
+fastmcp==4.2.12
+google-genai==3.12.0
+pydantic==2.14.4
 
-python-jose
-passlib
-bcrypt
-httpx2
+python-jose==3.5.0
+passlib==1.10.0
+bcrypt==5.1.0
+httpx2==2.18.4

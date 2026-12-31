@@ -8,3 +8,7 @@ __pycache__/
 *.db-shm
 .venv/
 .pytest_cache/
+
+.coverage
+.coverage.*
+htmlcov/
